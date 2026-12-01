@@ -1,0 +1,9 @@
+# Python virtual environment
+.venv/
+
+# Python temporary files
+__pycache__/
+*.pyc
+
+# Private environment variables
+.env
