@@ -1,3 +1,6 @@
+# OBSOLETE – do not use. Logic moved to skyblaze_ai.py
+# This file is kept only for reference and can be deleted.
+
 # SkyBlaze - intelligent-enemy behaviour (spawn avoidance, aiming, sampling, dive attacks).
 # (lines 876-901 and 928-968 of SkyBlaze_test_1.py, copied unchanged)
 

@@ -1,3 +1,6 @@
+# OBSOLETE – do not use. Logic moved to skyblaze_ai.py
+# This file is kept only for reference and can be deleted.
+
 # SkyBlaze - the enemy 'brain' shared by all intelligent enemies (PlayerModel)
 # (lines 146-315 of SkyBlaze_test_1.py, copied unchanged)
 
