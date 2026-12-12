@@ -66,6 +66,14 @@ FORMATION, WINDUP, DIVE = 0, 1, 2
 # Distances are kept squared (25*25) so hit checks can skip the square root. It's faster.
 ENEMY_RADIUS_SQ = 25 * 25
 PLAYER_RADIUS_SQ = 30 * 30
+# The two enemies of the anti-camping attack aim NOT at the middle of the ship but at its left and right
+# edge: this far from the ship's centre.  25 px or more is outside a straight shot (ENEMY_RADIUS),
+# under 30 px still touches the ship (PLAYER_RADIUS), so we use the middle of that 25..30 band.
+SIDE_OFFSET = (math.sqrt(ENEMY_RADIUS_SQ) + math.sqrt(PLAYER_RADIUS_SQ)) / 2.0
+# These two keep steering toward the ship's edge until they are this close (never earlier than the
+# normal 'commit' distance of the difficulty).  Without it the slow Easy divers cannot get from the
+# far side of the screen to the ship's edge in time.
+SIDE_COMMIT = 230.0
 # If an enemy thinks a bullet will hit it, it makes a short, quick sidestep.
 DODGE_TRIGGER = 30.0
 DODGE_SPEED = 480.0
@@ -76,6 +84,17 @@ SPEED_JITTER = (0.75, 1.25)
 
 BULLET_GIF = "bullet.gif"
 EXPLOSION_GIF = "explosion.gif"
+# Shield animation, best source first:
+#   1. shield_sheet.png - every frame of the video in one picture (real soft transparency, 30 fps)
+#   2. shield.gif       - the same animation as a GIF (1-bit transparency, 15 fps)
+#   3. neither file     - a ring drawn by code is used instead
+SHIELD_SHEET = "shield_sheet.png"
+SHIELD_FRAME = 157              # size of one frame in the sheet (pixels)
+SHIELD_COLS = 16                # frames per row in the sheet
+SHIELD_COUNT = 234              # frames in the sheet
+SHIELD_SHEET_FPS = 30           # speed of the sheet animation
+SHIELD_GIF = "shield.gif"
+SHIELD_GIF_FPS = 15             # speed of the GIF animation
 BULLET_FPS = 12.0
 EXPLOSION_FPS = 24.0
 EXPLOSION_TIME = 0.45
@@ -123,6 +142,9 @@ MAX_ENEMIES = max(d["enemies"] for d in DIFFICULTIES)
 
 # 200 = normal play; set to 10 only while testing the boss sequence quickly
 BOSS_SCORE = 200
+# If the player does not move for this many seconds during the wave (before the boss), two enemies
+# dive at him at once instead of one - this forces him to move.
+IDLE_LIMIT = 3.0
 BOSS_HP = 100
 BOSS_RADIUS = 52
 WIPE_TIME = 1.7
@@ -323,7 +345,7 @@ def design_decoy_minion(shape):
 
 class Invader:
     __slots__ = ("t", "x", "y", "mode", "timer", "dv", "dt", "react",
-                 "dir", "spd", "turn")
+                 "dir", "spd", "turn", "home", "side")
 
     def __init__(self, turtle_obj):
         self.t = turtle_obj
@@ -337,6 +359,8 @@ class Invader:
         self.dir = 1
         self.spd = 1.0
         self.turn = 0.0
+        self.home = 0.0      # own homing speed of a side diver (0 = use the normal one)
+        self.side = 0        # side diver: -1 = hits the ship's left edge, +1 = right edge, 0 = normal
 
 def design_boss_vortex(shape):
     """BOSS 1 - VORTEX (red).  Edit this function to redesign the boss."""
@@ -454,6 +478,16 @@ class Boss:
         self.last_col = None
         self.last_txt = None
         self.sh_vis = False
+        self.sh_gif = False
+        self.sh_frame = -1
+        self.sh_items = []
+        self.sh_prev = 0.0
+        self.sh_t0 = 0.0
+        self.sh_flash = 0.0
+        self.sh_flash_on = False
+        self.sh_flick = False
+        self.sh_spark_t = 0.0
+        self.sh_burst = None
         self.ice_vis = False
 
 class Game:
@@ -505,12 +539,22 @@ class Game:
         self.pred_skip_id = None
         self.pred_time_id = None
         self.pred_hover = None
+        self.end_items = []
+        self.end_buttons = []
+        self.end_ids = []
+        self.end_sel = 0
+        self.end_hover = None
+        self.end_token = 0
+        self.end_confetti = []
+        self.win_info = ("BOSS", "#ffd54f")
         self.allies = []
         self.boss_ai = BossAI()
         self.boss_ai.load(os.path.join(BASE_DIR, BOSS_BRAIN_FILE))
         self.gov_duel = FairnessGovernor(0.2)
         self.bullet_shapes = []
         self.expl_frames = []
+        self.shield_frames = []
+        self.shield_fps = SHIELD_GIF_FPS
         self._bullet_frame = 0
         self.logger = DataLogger()
         self.last_dir = 0
@@ -610,6 +654,9 @@ class Game:
         self.arena_b = -self.HH + 80
         self.arena_t = self.HH - 150
         self.duel_y = self.HH - 130
+        self.duel_x = 0.0            # where the duel boss stands (set in begin_handover)
+        self.duel_side = 1
+        self.duel_hp0 = float(BOSS_HP)
         self.boss_shot_speed = BOSS_SHOT_SPEED * self.SC
         self.boss_roam = BOSS_ROAM * self.SC
         self.boss_dodge = BOSS_DODGE_SPEED * self.SC
@@ -670,6 +717,27 @@ class Game:
             pass
         return frames
 
+    def _load_shield_frames(self):
+        """Frames of the shield animation (see SHIELD_SHEET above for the order of sources)."""
+        path = asset(SHIELD_SHEET)
+        if os.path.exists(path):
+            try:
+                sheet = tk.PhotoImage(master=self.canvas, file=path)
+                s = SHIELD_FRAME
+                frames = []
+                for i in range(SHIELD_COUNT):
+                    r, c = divmod(i, SHIELD_COLS)
+                    fr = tk.PhotoImage(master=self.canvas, width=s, height=s)
+                    self.canvas.tk.call(fr.name, "copy", sheet.name, "-from",
+                                        c * s, r * s, (c + 1) * s, (r + 1) * s)
+                    frames.append(fr)
+                self.shield_fps = SHIELD_SHEET_FPS
+                return frames
+            except Exception:
+                pass                              # e.g. an old Tk without PNG: use the GIF
+        self.shield_fps = SHIELD_GIF_FPS
+        return self._load_gif_frames(SHIELD_GIF)
+
     def _register_frames(self, name, prefix):
         """Register every GIF frame as a turtle shape; return the shape names."""
         shapes = []
@@ -725,20 +793,6 @@ class Game:
         return t
 
     def _build_pens(self):
-
-        border = self._make_pen()
-        border.color("white")
-        border.pensize(3)
-        m = 12
-        border.goto(-self.HW + m, -self.HH + m)
-        border.setheading(0)
-        border.pendown()
-        for _ in range(2):
-            border.fd(self.W - 2 * m)
-            border.lt(90)
-            border.fd(self.H - 2 * m)
-            border.lt(90)
-        border.penup()
         self.hud = self._make_pen()
         self.ui = self._make_pen()
         self.msg = self._make_pen()
@@ -807,6 +861,8 @@ class Game:
 
         self.expl_frames = self._load_gif_frames(EXPLOSION_GIF)
         self._images.extend(self.expl_frames)
+        self.shield_frames = self._load_shield_frames()
+        self._images.extend(self.shield_frames)
 
         self.boss_turtles = []
         for i, design in enumerate(BOSS_DESIGNS):
@@ -868,6 +924,9 @@ class Game:
             wn.onkeypress(lambda i=i: self.quick_start(i), k)
         for k in ("n", "N"):
             wn.onkeypress(lambda: self.on_predict(None), k)
+        for i, keys in enumerate((("r", "R"), ("m", "M"), ("q", "Q"))):
+            for k in keys:
+                wn.onkeypress(lambda i=i: self.on_end_key(i), k)
         wn.onkeypress(self.toggle_pause, "p")
         wn.onkeypress(self.toggle_pause, "P")
         wn.onkeypress(self.on_escape, "Escape")
@@ -916,13 +975,19 @@ class Game:
         if self.state == "menu":
             self.start_game(self.selected)
         elif self.state == "gameover":
-            self.show_menu()
+            if self.end_buttons:
+                self._end_activate(self.end_sel)
+            else:
+                self.show_menu()
 
     def move_selection(self, delta):
         if self.state == "menu":
             self.selected = (self.selected + delta) % len(DIFFICULTIES)
             self.draw_menu()
             self.wn.update()
+        elif self.state == "gameover" and self.end_buttons:
+            self.end_sel = (self.end_sel + delta) % len(self.end_buttons)
+            self._paint_end_menu()
 
     def quick_start(self, index):
         if self.state == "menu":
@@ -938,7 +1003,16 @@ class Game:
             elif hit is not None:
                 self.on_predict(hit)
             return
+        if self.state == "gameover" and self.end_buttons:
+            hit = self._end_hit(x, y)
+            if hit is not None:
+                self._end_activate(hit)
+            return
         if self.state != "menu":
+            return
+        ex = getattr(self, "exit_btn", None)
+        if ex is not None and abs(x - ex[0]) <= ex[2] / 2.0 and abs(y - ex[1]) <= ex[3] / 2.0:
+            self.quit()
             return
         for i, (cx, cy, w, h) in enumerate(self.buttons):
             if abs(x - cx) <= w / 2 and abs(y - cy) <= h / 2:
@@ -995,18 +1069,100 @@ class Game:
         t.end_fill()
         t.penup()
 
+    # ------------------------------------------------------------- neon helpers
+    # Colors used by the neon menu style (difficulty menu and bet menu).
+    _MENU_BG = "#0a0e24"
+    _MENU_GLOW = "#2fa8ff"
+
+    def _rgb(self, c):
+        try:
+            r, g, b = self.canvas.winfo_rgb(c)
+            return r // 257, g // 257, b // 257
+        except Exception:
+            return 255, 255, 255
+
+    def _mix(self, c, bg, k):
+        """Blend color c over bg; k=1 gives c, k=0 gives bg."""
+        r1, g1, b1 = self._rgb(c)
+        r2, g2, b2 = self._rgb(bg)
+        return "#%02x%02x%02x" % (int(r2 + (r1 - r2) * k),
+                                  int(g2 + (g1 - g2) * k),
+                                  int(b2 + (b1 - b2) * k))
+
+    @staticmethod
+    def _cut_pts(x0, y0, x1, y1, cut):
+        """Rectangle with cut corners, as a list of (x, y) points."""
+        return [(x0 + cut, y0), (x1 - cut, y0), (x1, y0 + cut), (x1, y1 - cut),
+                (x1 - cut, y1), (x0 + cut, y1), (x0, y1 - cut), (x0, y0 + cut)]
+
+    @staticmethod
+    def _poly(t, pts, fill, outline, width):
+        t.penup()
+        t.goto(pts[0])
+        t.setheading(0)
+        t.color(outline, fill if fill else outline)
+        t.pensize(width)
+        t.pendown()
+        if fill:
+            t.begin_fill()
+        for p in list(pts[1:]) + [pts[0]]:
+            t.goto(p)
+        if fill:
+            t.end_fill()
+        t.penup()
+
+    def _panel(self, t, cx, cy, w, h, cut, fill, color, glow=True):
+        """Turtle button with cut corners and a soft neon glow."""
+        pts = self._cut_pts(cx - w / 2.0, cy - h / 2.0, cx + w / 2.0, cy + h / 2.0, cut)
+        if glow:
+            for width, k in ((11, 0.14), (7, 0.30)):
+                self._poly(t, pts, None, self._mix(color, self._MENU_BG, k), width)
+        self._poly(t, pts, fill, color, 3)
+
+    def _draw_stars(self, t):
+        if not hasattr(self, "_menu_stars"):
+            rnd = random.Random(7)
+            self._menu_stars = [
+                (rnd.uniform(-self.HW, self.HW), rnd.uniform(-self.HH, self.HH),
+                 rnd.choice((2, 2, 3, 4)),
+                 rnd.choice(("#3a4a8a", "#5b6fc0", "#8fb4ff", "#c9a6ff")))
+                for _ in range(90)
+            ]
+        for x, y, s, c in self._menu_stars:
+            t.goto(x, y)
+            t.dot(s, c)
+
+    def _title_line(self, t, y, text, color):
+        """Subtitle flanked by two thin lines."""
+        t.color(color)
+        t.goto(0, y)
+        t.write(text, False, align="center", font=("Arial", 18, "bold"))
+        for sign in (-1, 1):
+            t.penup()
+            t.goto(sign * 150, y + 12)
+            t.pensize(2)
+            t.pendown()
+            t.goto(sign * 290, y + 12)
+            t.penup()
+
     def draw_menu(self):
         ui = self.ui
         ui.clear()
-        ui.color("white")
+        ui.penup()
+        self._draw_stars(ui)
+
+        # title: glow offsets first, white text on top
+        glow = self._mix(self._MENU_GLOW, "#05081a", 0.55)
+        font = ("Arial", 54, "bold")
+        for dx, dy in ((-3, 0), (3, 0), (0, -3), (0, 3)):
+            ui.color(glow)
+            ui.goto(dx, 170 + dy)
+            ui.write("SKYBLAZE", False, align="center", font=font)
+        ui.color("#f2f7ff")
         ui.goto(0, 170)
-        ui.write("SKYBLAZE", False, align="center", font=("Arial", 54, "bold"))
-        ui.color("#9fb4ff")
-        ui.goto(0, 130)
-        ui.color("white")
-        ui.goto(0, 85)
-        ui.write("Choose your difficulty", False, align="center",
-                 font=("Arial", 18, "normal"))
+        ui.write("SKYBLAZE", False, align="center", font=font)
+
+        self._title_line(ui, 85, "Choose your difficulty", "#7fe3ff")
 
         bw, bh, gap = 380, 64, 22
         self.buttons = []
@@ -1014,22 +1170,48 @@ class Game:
             cy = 20 - i * (bh + gap)
             self.buttons.append((0, cy, bw, bh))
             if i == self.selected:
-                self._rect(ui, 0, cy, bw, bh, "#23305e", d["color"])
+                self._panel(ui, 0, cy, bw, bh, 12,
+                            self._mix(d["color"], self._MENU_BG, 0.28), d["color"])
+                for sign in (-1, 1):          # side arrows
+                    ax = sign * (bw / 2.0 + 26)
+                    self._poly(ui, [(ax + sign * 14, cy),
+                                    (ax, cy + 14), (ax, cy - 14)],
+                               d["color"], d["color"], 1)
                 ui.color(d["color"])
             else:
-                self._rect(ui, 0, cy, bw, bh, "#0d1126", "#5a6285")
-                ui.color("#c8cce0")
+                self._panel(ui, 0, cy, bw, bh, 12, self._MENU_BG, "#3f6fb0", glow=False)
+                ui.color("#cfe6ff")
             ui.goto(0, cy - 15)
             ui.write("%d   %s" % (i + 1, d["name"]), False, align="center",
                      font=("Arial", 22, "bold"))
+
+        # EXIT button at the bottom centre (click it, or press Esc)
+        ew, eh = 128, 34
+        ex, ey = 0.0, -self.HH + 24 + eh / 2.0
+        self.exit_btn = (ex, ey, ew, eh)
+        self._panel(ui, ex, ey, ew, eh, 9, "#1a0d1c", "#ff5a6a")
+        ui.color("#ff8a96")
+        ui.pensize(3)
+        for ax, ay, bx, by in ((-5, 5, 5, -5), (-5, -5, 5, 5)):      # small X icon
+            ui.penup()
+            ui.goto(ex - 40 + ax, ey + ay)
+            ui.pendown()
+            ui.goto(ex - 40 + bx, ey + by)
+            ui.penup()
+        ui.color("#ffe3e6")
+        ui.goto(ex - 26, ey - 9)
+        ui.write("EXIT", False, align="left", font=("Arial", 14, "bold"))
+        ui.color("#a8707a")
+        ui.goto(ex + 54, ey - 6)
+        ui.write("Esc", False, align="right", font=("Arial", 10, "normal"))
 
         sel = DIFFICULTIES[self.selected]
         ui.color(sel["color"])
         for j, line in enumerate(sel["desc"]):
             ui.goto(0, -225 - j * 26)
-            ui.write(line, False, align="center", font=("Arial", 14, "normal"))
-        ui.color("#8a90ad")
-        ui.goto(0, -self.HH + 45)
+            ui.write(line, False, align="center", font=("Arial", 14, "bold"))
+        ui.color("#7f89b5")
+        ui.goto(0, -self.HH + 80)
         ui.write("Up/Down + Enter or 1/2/3 or click   |   in game: Left/Right or A/D, "
                  "Space = fire, P = pause, Esc = menu   |   Esc here = quit",
                  False, align="center", font=("Arial", 12, "normal"))
@@ -1050,6 +1232,7 @@ class Game:
         self.banner = None
         self.hud.clear()
         self.msg.clear()
+        self._close_end_menu()
         self._set_end_image(False)
         self.draw_menu()
         self.wn.update()
@@ -1094,6 +1277,7 @@ class Game:
         self.shot_id = 0
         self.dodge_p = 0.0
         self.dive_timer = random.uniform(*d["dive_gap"])
+        self.idle_t = 0.0
         self.held.clear()
 
         self.enemy_ai.begin_round(d["memory"], MEMORY_KEEP)
@@ -1174,13 +1358,30 @@ class Game:
         self.banner = None
         self.logger.finish("lose", self)
         self.save_brain()
-        self._set_end_image(True)
+        self._set_end_image(False)   # the neon game over menu replaces the old end picture
+        self.msg.clear()
+        try:
+            self._open_end_menu()
+        except Exception:
+            self._close_end_menu()
+            self._end_text_fallback()
+        self.wn.update()
+
+    # ------------------------------------------------------------ game over menu
+    _END_STAGE = {"wave": "Wave", "wipe": "Wave", "intro": "Boss battle",
+                  "predict": "Boss battle", "brawl": "Boss battle",
+                  "handover": "Boss battle", "duel": "Final duel"}
+
+    def _end_text_fallback(self, win=False):
+        """Plain text end screen (only used if the neon menu fails)."""
+        self._set_end_image(True, "winner" if win else "end")
         m = self.msg
         m.clear()
-        m.color("white")
-        if not self.end_ready:
+        m.color("#ffd54f" if win else "white")
+        if not (self.win_ready if win else self.end_ready):
             m.goto(0, 40)
-            m.write("GAME OVER", False, align="center", font=("Arial", 64, "bold"))
+            m.write("YOU WIN!" if win else "GAME OVER", False, align="center",
+                    font=("Arial", 64, "bold"))
         m.color(self.diff["color"])
         m.goto(0, -self.HH + 120)
         m.write("%s  -  Final score: %d" % (self.diff["name"], self.score), False,
@@ -1189,7 +1390,234 @@ class Game:
         m.goto(0, -self.HH + 80)
         m.write("Enter: main menu     Esc: quit", False, align="center",
                 font=("Arial", 16, "normal"))
-        self.wn.update()
+
+    def _end_rank(self):
+        """S / A / B / C from the health left in the duel and how few enemies got past you."""
+        hp = max(0.0, min(1.0, self.p_hp / float(PLAYER_DUEL_HP)))
+        miss = min(1.0, self.missed / float(max(1, self.diff["max_missed"])))
+        if hp >= 0.8 and miss <= 0.2:
+            return "S"
+        if hp >= 0.6 and miss <= 0.5:
+            return "A"
+        if hp >= 0.4:
+            return "B"
+        return "C"
+
+    def _open_end_menu(self, win=False):
+        """Neon end screen (game over, or victory when win=True): title, result panel and
+        three buttons (Retry / Main menu / Quit).  Everything is tagged endpanel."""
+        self._close_end_menu()
+        cv = self.canvas
+        tag = "endpanel"
+        items = self.end_items
+        pbg = "#0a0f26"
+        s = clamp(min(self.H / 720.0, self.W / 1280.0), 0.8, 1.6)
+
+        def add(item):
+            items.append(item)
+            return item
+
+        def X(v):                      # design units -> canvas x
+            return v * s
+
+        def Y(v):                      # design units (up = positive) -> canvas y
+            return -v * s
+
+        def F(n):
+            return max(8, int(round(n * s)))
+
+        def neon(pts, fill, color, width, glow=((10, 0.14), (6, 0.30))):
+            gids = [add(cv.create_polygon(pts, fill="", outline=self._mix(color, pbg, k),
+                                          width=w, tags=tag)) for w, k in glow]
+            return add(cv.create_polygon(pts, fill=fill, outline=color, width=width,
+                                         tags=tag)), gids
+
+        d = self.diff
+        secs = int(self.time)
+        clock = "%d:%02d" % (secs // 60, secs % 60)
+        if win:
+            boss_name, boss_col = self.win_info
+            hp_left = int(math.ceil(max(self.p_hp, 0.0)))
+            if self.predicted is None:
+                bet, bet_col = "NO BET", "#9fb4ff"
+            elif self.predict_ok:
+                bet, bet_col = "CORRECT", "#8dff7a"
+            else:
+                bet, bet_col = "WRONG", "#ff7a7a"
+            title, sub = "VICTORY", "%s MODE CLEARED" % d["name"]
+            accent, title_fill, sub_col = "#ffc61a", "#fff3c4", d["color"]
+            panel_col, inner_col = "#ffb300", "#6b5210"
+            rows = (("FINAL SCORE", "%d" % self.score, "#ffd54f", "#ffd54f", 20),
+                    ("BOSS DEFEATED", boss_name, boss_col, boss_col, 20),
+                    ("YOUR BET", bet, bet_col, bet_col, 20),
+                    ("HEALTH LEFT", "%d / %d" % (hp_left, PLAYER_DUEL_HP), "#8dff7a", "#8dff7a", 20),
+                    ("TIME", clock, "#4fd8ff", "#7fe3ff", 20),
+                    ("RANK", self._end_rank(), "#ffd54f", "#ffd54f", 30))
+            title_y, sub_y, top, row_h = 212, 143, 118, 34
+            btn0, step, bh = -164, 58, 48
+            labels = (("R", "PLAY AGAIN"), ("M", "MAIN MENU"), ("Q", "QUIT"))
+        else:
+            stage = self._END_STAGE.get(self.phase, "Wave")
+            title, sub = "GAME OVER", "YOU WERE DESTROYED"
+            accent, title_fill, sub_col = "#ff3b4a", "#ffe3e6", "#9fb4ff"
+            panel_col, inner_col = "#7a5cff", "#2f2a7a"
+            rows = (("DIFFICULTY", d["name"], d["color"], d["color"], 20),
+                    ("FINAL SCORE", "%d" % self.score, "#ffd54f", "#7fe3ff", 20),
+                    ("REACHED", stage, "#b57bff", "#7fe3ff", 20),
+                    ("TIME SURVIVED", clock, "#4fd8ff", "#7fe3ff", 20))
+            title_y, sub_y, top, row_h = 195, 122, 103, 36
+            btn0, step, bh = -125, 66, 50
+            labels = (("R", "RETRY"), ("M", "MAIN MENU"), ("Q", "QUIT"))
+
+        # dim the scene behind the menu
+        add(cv.create_rectangle(-self.W, -self.H, self.W, self.H, fill="#04061a",
+                                stipple="gray50", outline="", tags=tag))
+        if win:
+            self._add_confetti(add, tag)
+
+        # title: speed lines, glow, pale text on top
+        for sign in (-1, 1):
+            for dy, ln in ((title_y + 10, 170), (title_y - 5, 140), (title_y - 20, 110)):
+                add(cv.create_line(X(sign * 310), Y(dy), X(sign * (310 + ln)), Y(dy),
+                                   fill=accent, width=max(2, int(5 * s)), tags=tag))
+        tfont = ("Arial", F(74), "bold italic")
+        for dx, dy in ((-3, 0), (3, 0), (0, -3), (0, 3), (-3, 3), (3, 3)):
+            add(cv.create_text(dx, Y(title_y) + dy, text=title,
+                               fill=self._mix(accent, "#04061a", 0.45), font=tfont, tags=tag))
+        add(cv.create_text(0, Y(title_y), text=title, fill=title_fill, font=tfont, tags=tag))
+
+        # subtitle with thin lines on both sides
+        add(cv.create_text(0, Y(sub_y), text=sub, fill=sub_col,
+                           font=("Arial", F(22), "bold"), tags=tag))
+        for sign in (-1, 1):
+            add(cv.create_line(X(sign * 185), Y(sub_y), X(sign * 320), Y(sub_y),
+                               fill="#4a6fd0", width=2, tags=tag))
+
+        # result panel
+        bottom = top - (len(rows) * row_h + 32)
+        neon(self._cut_pts(X(-290), Y(top), X(290), Y(bottom), F(16)), pbg, panel_col, 3)
+        add(cv.create_polygon(self._cut_pts(X(-282), Y(top - 8), X(282), Y(bottom + 8), F(12)),
+                              fill="", outline=inner_col, width=1, tags=tag))
+        for i, (label, value, mark, vcol, vsize) in enumerate(rows):
+            ry = top - 16 - row_h / 2.0 - i * row_h
+            add(cv.create_polygon(X(-262), Y(ry + 6), X(-256), Y(ry), X(-262), Y(ry - 6),
+                                  X(-268), Y(ry), fill=mark, outline="", tags=tag))
+            add(cv.create_text(X(-244), Y(ry), text=label, fill="#cfe0ff", anchor="w",
+                               font=("Arial", F(16), "bold"), tags=tag))
+            add(cv.create_text(X(262), Y(ry), text=value, fill=vcol, anchor="e",
+                               font=("Arial", F(vsize), "bold"), tags=tag))
+
+        # buttons: turtle-style rectangles are stored for click detection
+        self.end_buttons = []
+        self.end_ids = []
+        bw = 340
+        for i, (key, label) in enumerate(labels):
+            cy = btn0 - i * step
+            self.end_buttons.append((0.0, cy * s, bw * s, bh * s))
+            btn, gids = neon(self._cut_pts(X(-bw / 2), Y(cy + bh / 2), X(bw / 2), Y(cy - bh / 2),
+                                           F(12)), "#070b1c", "#7a5cff", 3)
+            add(cv.create_text(X(-bw / 2 + 28), Y(cy), text=key, fill="#6f86c8",
+                               font=("Arial", F(13), "bold"), tags=tag))
+            lab = add(cv.create_text(0, Y(cy), text=label, fill="#b9c8ff",
+                                     font=("Arial", F(20), "bold"), tags=tag))
+            self.end_ids.append((btn, gids, lab))
+
+        add(cv.create_text(0, self.HH - 28, fill="#7f89b5", font=("Arial", F(12), "normal"),
+                           text="Up/Down + Enter   |   R %s   M main menu   Q or Esc quit   |   or click"
+                                % ("play again" if win else "retry"),
+                           tags=tag))
+        self.end_sel = 0
+        self.end_hover = None
+        self._paint_end_menu()
+        cv.tag_raise(tag)
+        if win:
+            self.end_token += 1
+            self._confetti_tick(self.end_token)
+
+    def _add_confetti(self, add, tag):
+        """Small coloured pieces that fall slowly behind the victory screen."""
+        cv = self.canvas
+        self.end_confetti = []
+        colors = ("#ffd54f", "#ff6fa5", "#4fd8ff", "#8dff7a", "#ffffff", "#b57bff")
+        for _ in range(70):
+            x = random.uniform(-self.HW, self.HW)
+            y = random.uniform(-self.HH, self.HH)
+            w = random.choice((4, 5, 6, 8))
+            item = add(cv.create_rectangle(x, y, x + w, y + w * random.choice((1, 1, 2)),
+                                           fill=random.choice(colors), outline="", tags=tag))
+            self.end_confetti.append([item, random.uniform(-0.6, 0.6), random.uniform(1.2, 3.2), y, x])
+
+    def _confetti_tick(self, token):
+        if token != self.end_token or self.state != "gameover" or not self.end_confetti:
+            return
+        cv = self.canvas
+        wrap_y = self.H + 20.0
+        wrap_x = self.W + 20.0
+        for c in self.end_confetti:
+            dx, dy = c[1], c[2]
+            c[3] += dy
+            c[4] += dx
+            if c[3] > self.HH + 10.0:
+                dy -= wrap_y
+                c[3] -= wrap_y
+            if abs(c[4]) > self.HW + 10.0:
+                shift = -wrap_x if c[4] > 0 else wrap_x
+                dx += shift
+                c[4] += shift
+            try:
+                cv.move(c[0], dx, dy)
+            except Exception:
+                return
+        self.wn.ontimer(lambda: self._confetti_tick(token), 40)
+
+    def _paint_end_menu(self):
+        cv = self.canvas
+        pbg = "#0a0f26"
+        for i, (btn, gids, lab) in enumerate(self.end_ids):
+            sel = (i == self.end_sel)
+            col = "#4fd8ff" if sel else "#7a5cff"
+            cv.itemconfigure(btn, fill=self._mix(col, pbg, 0.22) if sel else "#070b1c",
+                             outline=col)
+            for gid, k in zip(gids, (0.28, 0.55)):
+                cv.itemconfigure(gid, state="normal" if sel else "hidden",
+                                 outline=self._mix(col, pbg, k))
+            cv.itemconfigure(lab, fill="#ffffff" if sel else "#b9c8ff")
+
+    def _close_end_menu(self):
+        self._delete_items(self.end_items)
+        self.end_items = []
+        self.end_buttons = []
+        self.end_ids = []
+        self.end_sel = 0
+        self.end_token += 1          # stops the confetti animation
+        self.end_confetti = []
+        if self.end_hover is not None:
+            try:
+                self.canvas.configure(cursor="arrow")
+            except Exception:
+                pass
+        self.end_hover = None
+
+    def _end_hit(self, x, y):
+        for i, (cx, cy, w, h) in enumerate(self.end_buttons):
+            if abs(x - cx) <= w / 2.0 and abs(y - cy) <= h / 2.0:
+                return i
+        return None
+
+    def _end_activate(self, idx):
+        """0 = retry (same difficulty), 1 = main menu, 2 = quit."""
+        if self.state != "gameover" or not self.end_buttons:
+            return
+        if idx == 0:
+            self.show_menu()
+            self.start_game(self.selected)
+        elif idx == 1:
+            self.show_menu()
+        else:
+            self.quit()
+
+    def on_end_key(self, idx):
+        self._end_activate(idx)
 
     def place_invader(self, inv):
         """Put an enemy at the top - away from the lanes the player favours."""
@@ -1218,6 +1646,8 @@ class Game:
         inv.x, inv.y = x, y
         inv.mode = FORMATION
         inv.dt = inv.dv = inv.timer = 0.0
+        inv.home = 0.0
+        inv.side = 0
         inv.react = -1
         inv.dir = random.choice((-1, 1))
         inv.spd = random.uniform(*SPEED_JITTER)
@@ -1391,27 +1821,70 @@ class Game:
     _EXPL_OUTER = ("#ff9800", "#ff6d00", "#e64a19", "#bf360c", "#5d4037")
     _EXPL_INNER = ("#fff59d", "#ffe082", "#ffb74d", "#ff8a65", "#8d6e63")
 
-    def try_start_dive(self):
+    def try_start_dive(self, count=1):
+        """Start `count` enemies diving (1 normally, 2 as punishment for standing still)."""
         d = self.diff
         busy = 0
         for inv in self.active:
             if inv.mode != FORMATION:
                 busy += 1
-        if busy >= d["max_divers"]:
+        # A punishment dive may go one over the normal limit, so even on EASY (limit 1) two can attack.
+        cap = d["max_divers"] + (1 if count > 1 else 0)
+        n = min(count, cap - busy)
+        if n <= 0:
             return
-        # Picks the enemy that will dive: the one closest to where you are predicted to go (aim_x),
+        picked = self._side_divers(n) if count > 1 else []
+        # Picks the enemies that will dive: the ones closest to where you are predicted to go (aim_x),
         # plus a bit of luck. Enemies already very low (near you) are not picked.
+        if len(picked) < n:
+            min_y = self.player_y + 260 * self.SY
+            cands = []
+            for inv in self.active:
+                if inv.mode == FORMATION and inv.y > min_y and inv not in picked:
+                    score = abs(inv.x - self.enemy_ai.aim_x) + random.uniform(0.0, 160.0)
+                    if count > 1 and abs(inv.x - self.player_x) < 40.0:
+                        score += 1000.0       # punishment divers should not stand in the bullet line
+                    cands.append((score, id(inv), inv))
+            cands.sort()
+            picked += [inv for _, _, inv in cands[:n - len(picked)]]
+        for inv in picked:
+            inv.mode = WINDUP
+            inv.timer = d["windup"]
+            inv.dt = 0.0
+            if count > 1:
+                inv.side = -1 if inv.x < self.player_x else 1
+
+    def _side_divers(self, n):
+        """Punishment dive: pick enemies from DIFFERENT sides of the player (one left, one right).
+        Each gets its own homing speed so it arrives at the player's column only just before its
+        path is fixed - i.e. it comes in diagonally, not straight from above.  Standing still
+        and shooting straight up therefore does not work against two attackers."""
+        px = self.player_x
         min_y = self.player_y + 260 * self.SY
-        best, best_s = None, 1e18
+        min_dx = 70.0 * self.SX              # closer than this is not "from the side"
+        cap = self.homing * 2.5              # fastest sideways speed we allow
+        left, right = [], []
         for inv in self.active:
-            if inv.mode == FORMATION and inv.y > min_y:
-                s = abs(inv.x - self.enemy_ai.aim_x) + random.uniform(0.0, 160.0)
-                if s < best_s:
-                    best, best_s = inv, s
-        if best is not None:
-            best.mode = WINDUP
-            best.timer = d["windup"]
-            best.dt = 0.0
+            if inv.mode != FORMATION or inv.y <= min_y:
+                continue
+            commit = min(self.commit, SIDE_COMMIT * self.SY)
+            t_av = (inv.y - self.player_y - commit) / self.dive_speed   # time until the path is fixed
+            if t_av <= 0.2:
+                continue
+            dx = abs(inv.x - px)
+            side = -1 if inv.x < px else 1
+            dx_col = abs(inv.x - (px + side * SIDE_OFFSET))      # distance to the column it will aim at
+            need = dx_col / (0.95 * t_av)    # sideways speed that arrives at 95% of that time
+            if dx >= min_dx and need <= cap:
+                (left if side < 0 else right).append((dx + random.uniform(0.0, 80.0), id(inv), inv, need))
+        left.sort(reverse=True)
+        right.sort(reverse=True)
+        order = left[:1] + right[:1] + left[1:] + right[1:]   # one of each side first
+        picked = []
+        for _, _, inv, need in order[:n]:
+            inv.home = max(need, 30.0 * self.SX)
+            picked.append(inv)
+        return picked
 
     def drop_invader(self, inv):
         """ONE invader hit a wall: it turns around and moves down on its own."""
@@ -1432,6 +1905,13 @@ class Game:
         if mv:
             self.player_x = clamp(self.player_x + mv * self.player_speed * dt,
                                   -self.player_lim, self.player_lim)
+            self.idle_t = 0.0
+        else:
+            # Standing still for IDLE_LIMIT seconds: two enemies attack instead of one.
+            self.idle_t += dt
+            if self.idle_t >= IDLE_LIMIT:
+                self.idle_t = 0.0
+                self.try_start_dive(2)
 
         self.sample_acc += dt
         if self.sample_acc >= SAMPLE:
@@ -1512,9 +1992,14 @@ class Game:
                 inv.y -= self.dive_speed * dt
                 # While far from you, a diver steers toward you; once close, its path is fixed.
                 # That's what lets you dodge it by moving at the right time.
-                if inv.y - self.player_y > self.commit:
-                    gap_x = self.dive_target(inv) - inv.x
-                    mx = self.homing * dt
+                commit = min(self.commit, SIDE_COMMIT * self.SY) if inv.side else self.commit
+                if inv.y - self.player_y > commit:
+                    if inv.side:
+                        # Anti-camping attacker: aims at the ship's side, so a straight shot misses it.
+                        gap_x = self.player_x + inv.side * SIDE_OFFSET - inv.x
+                    else:
+                        gap_x = self.dive_target(inv) - inv.x
+                    mx = (inv.home or self.homing) * dt
                     inv.x += mx if gap_x > mx else -mx if gap_x < -mx else gap_x
                 if inv.y < self.lose_y:
                     self.place_invader(inv)
@@ -1677,6 +2162,23 @@ class Game:
         return None
 
     def on_motion(self, event):
+        if self.state == "gameover" and self.end_buttons:
+            try:
+                x = self.canvas.canvasx(event.x)
+                y = -self.canvas.canvasy(event.y)
+            except Exception:
+                return
+            hit = self._end_hit(x, y)
+            if hit is not None and hit != self.end_sel:
+                self.end_sel = hit
+                self._paint_end_menu()
+            if hit != self.end_hover:
+                self.end_hover = hit
+                try:
+                    self.canvas.configure(cursor="hand2" if hit is not None else "arrow")
+                except Exception:
+                    pass
+            return
         if not self.pred_rows:
             return
         try:
@@ -1691,32 +2193,46 @@ class Game:
 
     def _paint_predict_menu(self):
         cv = self.canvas
+        pbg = "#0a0f26"
+        glow_rows = getattr(self, "pred_glow", [])
         for i, (card, btn) in enumerate(self.pred_row_ids):
             hot = (self.pred_hover == i)
             col = BOSS_DESIGNS[i]["color"]
-            cv.itemconfigure(card, fill="#1a2447" if hot else "#111833",
-                             outline=col if hot else "#3a4470")
-            cv.itemconfigure(btn, fill="#2c3b70" if hot else "#0b1022")
+            cv.itemconfigure(card, fill="#16224a" if hot else "#0d1430",
+                             outline=col if hot else "#2c4a8a")
+            cv.itemconfigure(btn, fill=self._mix(col, pbg, 0.30) if hot else "#070b1c")
+            if i < len(glow_rows):
+                for gid, k in zip(glow_rows[i], ((0.28, 0.55) if hot else (0.14, 0.30))):
+                    cv.itemconfigure(gid, outline=self._mix(col, pbg, k))
         if self.pred_skip_id is not None:
             hot = (self.pred_hover == "skip")
-            cv.itemconfigure(self.pred_skip_id, fill="#2c3b70" if hot else "#0b1022")
+            cv.itemconfigure(self.pred_skip_id, fill="#2c3b70" if hot else "#070b1c")
         try:
             cv.configure(cursor="hand2" if self.pred_hover is not None else "arrow")
         except Exception:
             pass
 
     def _open_predict_menu(self):
-        """Bet menu: a picture of every fighting boss on the left, its name on the
-        right.  The player clicks the name of the boss he bets on."""
+        """Bet menu (neon style): a picture of every fighting boss on the left, its
+        name on the right.  The player clicks the name of the boss he bets on."""
         self._close_predict_menu()
         cv = self.canvas
         # Everything in this menu gets the tag predpanel, so it can be raised or deleted all at once.
         tag = "predpanel"
         items = self.pred_items
+        pbg = "#0a0f26"
+        cyan = "#4fd8ff"
 
         def add(item):
             items.append(item)
             return item
+
+        def neon(pts, fill, color, width, glow=((10, 0.14), (6, 0.30))):
+            """Cut-corner polygon with soft glow lines under it. Returns (main_id, glow_ids)."""
+            gids = [add(cv.create_polygon(pts, fill="", outline=self._mix(color, pbg, k),
+                                          width=w, tags=tag)) for w, k in glow]
+            return add(cv.create_polygon(pts, fill=fill, outline=color, width=width,
+                                         tags=tag)), gids
 
         n = len(BOSS_DESIGNS)
         gap, head, foot = 14, 118, 82
@@ -1727,27 +2243,38 @@ class Game:
         left, right = cx - pw / 2.0, cx + pw / 2.0
         top, bottom = cy + ph / 2.0, cy - ph / 2.0
 
-        add(cv.create_rectangle(left, -top, right, -bottom, fill="#0b1022",
-                                outline="#9fb4ff", width=3, tags=tag))
-        add(cv.create_text(cx, -(top - 36), text="WHO WILL WIN?", fill="white",
+        # outer frame with glow, plus a thin inner line
+        neon(self._cut_pts(left, -top, right, -bottom, 26), pbg, cyan, 3)
+        add(cv.create_polygon(self._cut_pts(left + 8, -top + 8, right - 8, -bottom - 8, 20),
+                              fill="", outline="#1f5f8f", width=1, tags=tag))
+
+        # title with a small glow behind it
+        ty = -(top - 38)
+        for dx, dy in ((-2, 0), (2, 0), (0, -2), (0, 2)):
+            add(cv.create_text(cx + dx, ty + dy, text="WHO WILL WIN?",
+                               fill=self._mix("#2fa8ff", pbg, 0.55),
+                               font=("Arial", 34, "bold"), tags=tag))
+        add(cv.create_text(cx, ty, text="WHO WILL WIN?", fill="#f2f7ff",
                            font=("Arial", 34, "bold"), tags=tag))
-        add(cv.create_text(cx, -(top - 80),
+        add(cv.create_text(cx, -(top - 82),
                            text="Click the name of the boss you bet on",
-                           fill="#9fb4ff", font=("Arial", 15, "normal"), tags=tag))
-        add(cv.create_text(cx, -(top - 102),
+                           fill="#7fe3ff", font=("Arial", 15, "bold"), tags=tag))
+        add(cv.create_text(cx, -(top - 104),
                            text="Right bet = %d allies help you in the final duel" % ALLY_COUNT,
-                           fill="#8dff7a", font=("Arial", 12, "normal"), tags=tag))
-        self.pred_time_id = add(cv.create_text(right - 28, -(top - 36), text="", fill="#ffd54f",
+                           fill="#8dff7a", font=("Arial", 12, "bold"), tags=tag))
+        self.pred_time_id = add(cv.create_text(right - 34, -(top - 38), text="", fill="#ffb300",
                                                font=("Arial", 22, "bold"), anchor="e", tags=tag))
 
         self.pred_rows = []
         self.pred_row_ids = []
+        self.pred_glow = []
         y = top - head
         for i, d in enumerate(BOSS_DESIGNS):
             ry = y - row_h / 2.0
             rx0, rx1 = left + 24.0, right - 24.0
-            card = add(cv.create_rectangle(rx0, -(ry + row_h / 2.0), rx1, -(ry - row_h / 2.0),
-                                           fill="#111833", outline="#3a4470", width=2, tags=tag))
+            card = add(cv.create_polygon(
+                self._cut_pts(rx0, -(ry + row_h / 2.0), rx1, -(ry - row_h / 2.0), 10),
+                fill="#0d1430", outline="#2c4a8a", width=2, tags=tag))
 
             ix = rx0 + 70.0
             kind, data = self.boss_icons[i]
@@ -1763,24 +2290,25 @@ class Game:
 
             bx0, bx1 = rx0 + 140.0, rx1 - 14.0
             bh = row_h - 26.0
-            btn = add(cv.create_rectangle(bx0, -(ry + bh / 2.0), bx1, -(ry - bh / 2.0),
-                                          fill="#0b1022", outline=d["color"], width=3, tags=tag))
-            add(cv.create_text(bx0 + 22, -ry, text="%d" % (i + 1), fill="#8a90ad",
+            btn, gids = neon(self._cut_pts(bx0, -(ry + bh / 2.0), bx1, -(ry - bh / 2.0), 10),
+                             "#070b1c", d["color"], 3)
+            add(cv.create_text(bx0 + 22, -ry, text="%d" % (i + 1), fill="#8fb8ff",
                                font=("Arial", 16, "bold"), tags=tag))
             add(cv.create_text((bx0 + bx1) / 2.0 + 10, -ry, text=d["name"], fill=d["color"],
                                font=("Arial", 28, "bold"), tags=tag))
             # For click detection we store turtle-style coordinates here (up = positive y), not canvas ones.
             self.pred_rows.append((cx, ry, rx1 - rx0, row_h))
             self.pred_row_ids.append((card, btn))
+            self.pred_glow.append(gids)
             y -= row_h + gap
 
         sy = bottom + foot / 2.0
         sw, sh = 300.0, 44.0
         self.pred_skip = (cx, sy, sw, sh)
-        self.pred_skip_id = add(cv.create_rectangle(cx - sw / 2, -(sy + sh / 2), cx + sw / 2,
-                                                    -(sy - sh / 2), fill="#0b1022",
-                                                    outline="#5a6285", width=2, tags=tag))
-        add(cv.create_text(cx, -sy, text="N   Skip (no bet)", fill="#c8cce0",
+        self.pred_skip_id, _ = neon(
+            self._cut_pts(cx - sw / 2, -(sy + sh / 2), cx + sw / 2, -(sy - sh / 2), 10),
+            "#070b1c", "#4a7fc0", 2, glow=((8, 0.12),))
+        add(cv.create_text(cx, -sy, text="N   Skip (no bet)", fill="#cfe6ff",
                            font=("Arial", 16, "bold"), tags=tag))
         self.pred_hover = None
         cv.tag_raise(tag)
@@ -1793,6 +2321,7 @@ class Game:
         self.pred_skip = None
         self.pred_skip_id = None
         self.pred_time_id = None
+        self.pred_glow = []
         if self.pred_hover is not None:
             try:
                 self.canvas.configure(cursor="arrow")
@@ -1855,20 +2384,178 @@ class Game:
 
     # Each boss's health bar, name, shield and ice are drawn straight on the canvas.
     # They are created once and then only moved or shown/hidden (re-creating them is slow).
+    # ------------------------------------------------------------- shield effect
+    # An energy ring like a glowing, crackling bubble: a wobbling double edge, soft glow layers,
+    # and small sparks that jump around it.  It is drawn with a few canvas items that are only
+    # re-positioned each frame (never re-created).
+    _SH_N = 36
+    _SH_COL = {"outer": "#0b3566", "mid": "#1664c0", "line": "#3fb0ff", "core": "#e6f8ff",
+               "f_line": "#b5e6ff", "f_core": "#ffffff", "spark": "#ffffff"}
+
+    def _sh_tab(self):
+        tab = getattr(self, "_sh_table", None)
+        if tab is None:
+            n = self._SH_N
+            tab = [(math.cos(2.0 * math.pi * i / n), math.sin(2.0 * math.pi * i / n),
+                    2.0 * math.pi * i / n) for i in range(n)]
+            self._sh_table = tab
+        return tab
+
+    @staticmethod
+    def _sh_wobble(th, t, ph, amp):
+        return 1.0 + amp * (0.55 * math.sin(3.0 * th + 1.9 * t + ph)
+                            + 0.30 * math.sin(5.0 * th - 2.6 * t + 1.7 * ph)
+                            + 0.15 * math.sin(9.0 * th + 4.1 * t - ph))
+
+    def _sh_ring(self, x, cy, R, t, ph, amp=0.07):
+        pts = []
+        for c, s, th in self._sh_tab():
+            rr = R * self._sh_wobble(th, t, ph, amp)
+            pts.append(x + c * rr)
+            pts.append(cy + s * rr)
+        return pts
+
+    def _make_shield_items(self, b):
+        """Creates the shield canvas items (hidden); returns the main one."""
+        cv = self.canvas
+        if self.shield_frames:                    # real GIF: a single image item
+            b.sh_gif = True
+            b.sh_items = []
+            b.sh_vis = False
+            b.sh_frame = -1
+            return cv.create_image(0, 0, image=self.shield_frames[0], state="hidden")
+        b.sh_gif = False
+        col = self._SH_COL
+        z = [0, 0, 0, 0, 0, 0]
+
+        def ring(color, width):
+            return cv.create_polygon(z, fill="", outline=color, width=width, smooth=True,
+                                     state="hidden")
+        outer = ring(col["outer"], 12)
+        mid = ring(col["mid"], 7)
+        line = ring(col["line"], 3)
+        core = ring(col["core"], 2)
+        sparks = [cv.create_line(0, 0, 0, 0, 0, 0, fill=col["spark"], width=2, state="hidden")
+                  for _ in range(4)]
+        b.sh_items = [mid, line, core] + sparks
+        b.sh_vis = False
+        b.sh_prev = 0.0
+        b.sh_flash = 0.0
+        b.sh_flash_on = False
+        b.sh_flick = False
+        b.sh_spark_t = 0.0
+        b.sh_burst = None
+        return outer
+
+    def _update_shield(self, b, sh, x, y):
+        """Draws / hides the shield of boss b (called every frame from render_boss)."""
+        cv = self.canvas
+        if b.sh_gif:
+            if b.shield_hp > 0.0:
+                if not b.sh_vis:
+                    b.sh_vis = True
+                    cv.itemconfigure(sh, state="normal")
+                cv.coords(sh, x, -y)
+                idx = int(self.time * self.shield_fps) % len(self.shield_frames)
+                if idx != b.sh_frame:
+                    b.sh_frame = idx
+                    cv.itemconfigure(sh, image=self.shield_frames[idx])
+            elif b.sh_vis:
+                b.sh_vis = False
+                cv.itemconfigure(sh, state="hidden")
+            return
+        t = self.time
+        cy = -y
+        col = self._SH_COL
+        mid, line, core = b.sh_items[0], b.sh_items[1], b.sh_items[2]
+        sparks = b.sh_items[3:]
+        R0 = BOSS_RADIUS + SHIELD_PAD
+        if b.shield_hp > 0.0:
+            if not b.sh_vis or b.sh_burst is not None:
+                b.sh_vis = True
+                b.sh_burst = None
+                b.sh_t0 = t
+                b.sh_prev = b.shield_hp
+                for it in [sh] + b.sh_items:
+                    cv.itemconfigure(it, state="normal")
+                cv.itemconfigure(core, width=2, outline=col["core"])
+            frac = clamp(b.shield_hp / SHIELD_HP, 0.0, 1.0)
+            if b.shield_hp < b.sh_prev - 1e-6:
+                b.sh_flash = t + 0.18              # a bullet just hit the shield
+            b.sh_prev = b.shield_hp
+            flash = t < b.sh_flash
+            grow = min(1.0, 0.55 + 0.45 * (t - b.sh_t0) / 0.30)        # grows in when it appears
+            R = R0 * grow * (1.07 if flash else 1.0)
+            k = 0.55 + 0.45 * frac                                     # thinner when weak
+            glow = self._sh_ring(x, cy, R, t, 0.0)
+            cv.coords(sh, *glow)
+            cv.coords(mid, *glow)
+            cv.coords(line, *glow)
+            cv.coords(core, *self._sh_ring(x, cy, R * 0.985, t, 1.3))
+            cv.itemconfigure(sh, width=max(2, int(12 * k)))
+            cv.itemconfigure(mid, width=max(2, int(7 * k)))
+            if flash != b.sh_flash_on:
+                b.sh_flash_on = flash
+                cv.itemconfigure(line, outline=col["f_line"] if flash else col["line"],
+                                 width=5 if flash else 3)
+                cv.itemconfigure(core, outline=col["f_core"] if flash else col["core"])
+            # nearly broken: the soft glow flickers
+            flick = frac < 0.3 and bool(int(t * 18.0) & 1)
+            if flick != b.sh_flick:
+                b.sh_flick = flick
+                st = "hidden" if flick else "normal"
+                cv.itemconfigure(sh, state=st)
+                cv.itemconfigure(mid, state=st)
+            # sparks: every 0.07 s they jump to new places on the ring
+            if t >= b.sh_spark_t:
+                b.sh_spark_t = t + 0.07
+                for sp in sparks:
+                    if random.random() < 0.7:
+                        th0 = random.uniform(0.0, 2.0 * math.pi)
+                        pts = []
+                        for j in range(5):
+                            th = th0 + j * 0.10
+                            rr = R * self._sh_wobble(th, t, 1.3, 0.07) + random.uniform(-4.0, 4.0)
+                            pts.append(x + math.cos(th) * rr)
+                            pts.append(cy + math.sin(th) * rr)
+                        cv.coords(sp, *pts)
+                        cv.itemconfigure(sp, state="normal")
+                    else:
+                        cv.itemconfigure(sp, state="hidden")
+        elif b.sh_vis:
+            # shield just broke: one bright ring expands and fades out
+            if b.sh_burst is None:
+                b.sh_burst = t
+                for it in [sh, mid, line] + sparks:
+                    cv.itemconfigure(it, state="hidden")
+                cv.itemconfigure(core, state="normal", outline=col["f_core"], width=4)
+            p = (t - b.sh_burst) / 0.25
+            if p >= 1.0:
+                b.sh_vis = False
+                b.sh_burst = None
+                cv.itemconfigure(core, state="hidden")
+            else:
+                cv.coords(core, *self._sh_ring(x, cy, R0 * (1.0 + 0.6 * p), t, 1.3))
+                fade = self._mix(col["f_core"], "#0b1c3a", 1.0 - p)
+                cv.itemconfigure(core, outline=fade, width=max(1, int(4 * (1.0 - p))))
+
     def _make_boss_ui(self, b):
         cv = self.canvas
         bg = cv.create_rectangle(0, 0, 0, 0, fill="#101420", outline="white")
         fg = cv.create_rectangle(0, 0, 0, 0, fill="#3ddc84", outline="")
         txt = cv.create_text(0, 0, text=b.name, fill=b.design["color"],
                              font=("Arial", 12, "bold"))
-        sh = cv.create_oval(0, 0, 0, 0, outline="#4dd0e1", width=3, state="hidden")
+        sh = self._make_shield_items(b)
         ice = cv.create_oval(0, 0, 0, 0, outline="#e1f5fe", width=4, dash=(6, 3),
                              state="hidden")
         b.ui = [bg, fg, txt, sh, ice]
 
     def _drop_boss_ui(self, b):
         self._delete_items(b.ui)
+        self._delete_items(b.sh_items)
         b.ui = []
+        b.sh_items = []
+        b.sh_vis = False
 
     def begin_brawl(self):
         self.phase = "brawl"
@@ -2185,8 +2872,11 @@ class Game:
         boss.dodge_t = 0.0
         boss.pending.clear()
         boss.seen.clear()
-        boss.hp = max(boss.hp, float(DUEL_MIN_HP))
+        # The winner of the brawl always faces the player with FULL health: the bar refills
+        # smoothly during the handover (see step_handover).
+        self.duel_hp0 = max(1.0, min(boss.hp, float(BOSS_HP)))
         boss.hx, boss.hy = boss.x, boss.y
+        self._pick_duel_spot()
         self.player_x = 0.0
         self._drawn_px = None
         self.p_hp = PLAYER_DUEL_HP
@@ -2210,8 +2900,9 @@ class Game:
         b = self.duel_boss
         p = clamp(t / HANDOVER_GLIDE, 0.0, 1.0)
         e = p * p * (3.0 - 2.0 * p)
-        b.x = b.hx + (0.0 - b.hx) * e
+        b.x = b.hx + (self.duel_x - b.hx) * e
         b.y = b.hy + (self.duel_y - b.hy) * e
+        b.hp = self.duel_hp0 + (float(BOSS_HP) - self.duel_hp0) * e
         b.vx = b.vy = 0.0
         b.hurt = max(0.0, b.hurt - dt)
         if not self.duel_player_shown and t >= 0.6:
@@ -2256,13 +2947,21 @@ class Game:
         if a in self.allies:
             self.allies.remove(a)
 
+    def _pick_duel_spot(self):
+        """The duel boss stands to ONE SIDE of the player (who starts at x = 0), never in his line
+        of fire: far enough that a straight shot cannot touch it."""
+        self.duel_side = random.choice((-1, 1))
+        off = clamp(0.30 * self.arena_r, 3.0 * BOSS_RADIUS, self.arena_r - 40.0)
+        self.duel_x = self.duel_side * off
+
     def begin_duel(self):
         self.phase = "duel"
         self.phase_t = 0.0
         self.set_banner(None)
         b = self.duel_boss
-        b.x, b.y = 0.0, self.duel_y
-        b.dir = random.choice((-1, 1))
+        b.x, b.y = self.duel_x, self.duel_y
+        b.hp = float(BOSS_HP)
+        b.dir = self.duel_side          # starts by moving away from the player's column
         b.turn = random.uniform(*TURN_TIME)
         b.spd_f = random.uniform(0.8, 1.25)
         b.fire_cd = random.uniform(1.0, 1.8)
@@ -2420,27 +3119,22 @@ class Game:
         self.bullet.hideturtle()
         for inv in self.pool:
             inv.t.hideturtle()
+        boss = self.duel_boss        # remember who we beat before _clear_boss_stuff() forgets it
+        self.win_info = ((boss.name, boss.design["color"]) if boss is not None
+                         else ("BOSS", "#ffd54f"))
         self._clear_boss_stuff()
         self.banner = None
         self.hud.clear()
         self._clear_explosions()
-        self._set_end_image(True, "winner")
+        self._set_end_image(False)   # the neon victory screen replaces the old winner picture
         self.logger.finish("win", self)
         self.save_brain()
-        m = self.msg
-        m.clear()
-        m.color("#ffd54f")
-        if not self.win_ready:
-            m.goto(0, 40)
-            m.write("YOU WIN!", False, align="center", font=("Arial", 64, "bold"))
-        m.color(self.diff["color"])
-        m.goto(0, -self.HH + 120)
-        m.write("%s  -  Final score: %d" % (self.diff["name"], self.score), False,
-                align="center", font=("Arial", 24, "bold"))
-        m.color("white")
-        m.goto(0, -self.HH + 80)
-        m.write("Enter: main menu     Esc: quit", False, align="center",
-                font=("Arial", 16, "normal"))
+        self.msg.clear()
+        try:
+            self._open_end_menu(win=True)
+        except Exception:
+            self._close_end_menu()
+            self._end_text_fallback(win=True)
         self.wn.update()
 
     def _clear_boss_stuff(self):
@@ -2501,14 +3195,7 @@ class Game:
             if label != b.last_txt:
                 b.last_txt = label
                 cv.itemconfigure(txt, text=label)
-            r = BOSS_RADIUS + SHIELD_PAD
-            has_shield = b.shield_hp > 0.0
-            if has_shield:
-                cv.coords(sh, x - r, -y - r, x + r, -y + r)
-                cv.itemconfigure(sh, width=2 + int(4 * b.shield_hp / SHIELD_HP))
-            if has_shield != b.sh_vis:
-                b.sh_vis = has_shield
-                cv.itemconfigure(sh, state="normal" if has_shield else "hidden")
+            self._update_shield(b, sh, x, y)
             frozen = b.frozen > 0.0
             if frozen:
                 r2 = BOSS_RADIUS + 4
